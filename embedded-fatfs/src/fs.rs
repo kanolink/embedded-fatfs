@@ -681,7 +681,8 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
 
     /// Allocates up to `count` clusters as one chain linked after `prev_cluster`; see
     /// [`alloc_cluster_chain`]. Returns the first cluster of the new chain and how many clusters it
-    /// has; fewer than `count` means the volume ran out of free clusters.
+    /// has; fewer than `count` means the volume ran out of free clusters. After an error the free
+    /// cluster count becomes an estimate, too high by the clusters marked before it.
     pub(crate) async fn alloc_clusters(
         &self,
         prev_cluster: Option<u32>,

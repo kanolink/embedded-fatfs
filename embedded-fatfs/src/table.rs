@@ -790,9 +790,10 @@ pub(crate) struct AllocatedClusters {
 /// and FAT32 the table is read and written a [`FAT_WINDOW`] at a time; FAT12 allocates a cluster
 /// at a time like [`alloc_cluster`].
 ///
-/// The new chain is linked to `prev_cluster` only once it is complete, so an I/O error part way
-/// leaves the clusters marked so far allocated to no file: they are lost until a filesystem check,
-/// not part of a file.
+/// On FAT16 and FAT32 the new chain is linked to `prev_cluster` only once it is complete, so an
+/// I/O error part way leaves the clusters marked so far allocated to no file: they are lost until
+/// a filesystem check. FAT12 links each cluster as it allocates it, so after an error those stay
+/// linked after `prev_cluster`, and are lost only when there is none.
 pub(crate) async fn alloc_cluster_chain<S, E>(
     fat: &mut S,
     fat_type: FatType,
@@ -817,6 +818,7 @@ where
     };
     let Some(mut window) = Window::new(fat_type) else {
         let mut prev = prev_cluster;
+        let mut hint = hint;
         while allocated.count < count {
             let cluster = match alloc_cluster(fat, fat_type, prev, hint, total_clusters).await {
                 Ok(cluster) => cluster,
@@ -825,6 +827,8 @@ where
             };
             note(&mut allocated, cluster);
             prev = Some(cluster);
+            // As `FileSystem::alloc_cluster` moves the hint: the next search starts after this one.
+            hint = Some(cluster + 1);
         }
         return Ok(allocated);
     };
@@ -933,8 +937,11 @@ where
             let Some(current) = self.cluster else {
                 break;
             };
-            if let Some(Err(err)) = self.next().await {
-                return Err(err);
+            match self.next().await {
+                Some(Err(err)) => return Err(err),
+                // A failed read earlier stops the iterator without clearing the current cluster.
+                None if self.err => break,
+                _ => {}
             }
             self.previous = Some(current);
             moved += 1;
@@ -1332,6 +1339,54 @@ mod tests {
             .unwrap();
         assert_eq!(allocated.count, 2);
         assert_eq!(chain_from(&mut fat, 10).await, [10, 130, 300]);
+    }
+
+    #[tokio::test]
+    async fn fat12_skip_stops_after_a_read_error() {
+        type S = FailingReads<FromTokio<Cursor<Vec<u8>>>>;
+        // The FAT12 map of `test_fat12`: 4 -> 5 -> 6 -> 7 -> 8.
+        let fat: Vec<u8> = vec![
+            0xF0, 0xFF, 0xFF, 0x03, 0x40, 0x00, 0x05, 0x60, 0x00, 0x07, 0x80, 0x00, 0xFF, 0xAF, 0x00, 0x14, 0xC0, 0x00,
+        ];
+        let mut storage = FailingReads {
+            inner: FromTokio::new(Cursor::new(fat)),
+            fail_reads: 1,
+            writes: 0,
+        };
+        let mut iter = ClusterIterator::<&mut S, std::io::Error, S>::new(&mut storage, FatType::Fat12, 4);
+        assert!(iter.skip(3).await.is_err());
+        // A second call returns at once instead of counting to `u32::MAX`.
+        assert_eq!(iter.skip(u32::MAX).await.ok(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn fat12_alloc_cluster_chain_links_the_free_clusters_in_order() {
+        // Clusters 2..=9 used except 5 and 7; the chain must take 5 then 7, once each.
+        let mut fat = vec![0u8; 16];
+        let mut cur = FromTokio::new(Cursor::new(core::mem::take(&mut fat)));
+        for cluster in 2..10 {
+            if cluster != 5 && cluster != 7 {
+                write_fat(&mut cur, FatType::Fat12, cluster, FatValue::EndOfChain)
+                    .await
+                    .unwrap();
+            }
+        }
+        let allocated = alloc_cluster_chain(&mut cur, FatType::Fat12, Some(2), Some(3), 8, 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(allocated.ends, Some((5, 7)));
+        assert_eq!(
+            read_fat(&mut cur, FatType::Fat12, 2).await.ok(),
+            Some(FatValue::Data(5))
+        );
+        assert_eq!(
+            read_fat(&mut cur, FatType::Fat12, 5).await.ok(),
+            Some(FatValue::Data(7))
+        );
+        assert_eq!(
+            read_fat(&mut cur, FatType::Fat12, 7).await.ok(),
+            Some(FatValue::EndOfChain)
+        );
     }
 
     #[tokio::test]
