@@ -228,3 +228,50 @@ async fn truncate_front_with_failing_chain_read_changes_nothing() {
     let mut file = root.open_file("LOG.TXT").await.unwrap();
     assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 3 * cluster_size);
 }
+
+#[tokio::test]
+async fn truncate_front_keeps_the_reserved_bits_of_freed_fat32_entries() {
+    let volume = Volume::new().await;
+    let raw = |cluster: u32| {
+        let data = volume.data.lock().unwrap();
+        let offset = volume.fat_start + cluster as usize * 4;
+        u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
+    };
+    // Set the reserved top bits of cluster 3's entry in both FAT copies; the link stays 4.
+    {
+        let mut data = volume.data.lock().unwrap();
+        let fat_size = {
+            let sectors = u32::from_le_bytes(data[36..40].try_into().unwrap()) as usize;
+            sectors * u16::from_le_bytes([data[11], data[12]]) as usize
+        };
+        for copy in 0..2 {
+            let offset = volume.fat_start + copy * fat_size + 3 * 4;
+            data[offset + 3] |= 0xA0;
+        }
+    }
+    assert_eq!(raw(3), 0xA000_0004);
+
+    let root = volume.fs.root_dir();
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+    file.truncate_front(1).await.unwrap();
+    assert_eq!(raw(3), 0xA000_0000, "freed, reserved bits kept");
+    assert_eq!(volume.entry(4), 5);
+}
+
+#[tokio::test]
+async fn truncate_front_reports_a_link_to_a_reserved_cluster() {
+    let volume = Volume::new().await;
+    // Point cluster 3 at cluster 1, which no chain may use.
+    {
+        let mut data = volume.data.lock().unwrap();
+        let offset = volume.fat_start + 3 * 4;
+        data[offset..offset + 4].copy_from_slice(&1u32.to_le_bytes());
+    }
+    let root = volume.fs.root_dir();
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+    assert!(matches!(
+        file.truncate_front(2).await,
+        Err(embedded_fatfs::Error::CorruptedFileSystem)
+    ));
+    assert_eq!(volume.entry(3), 1, "nothing changed");
+}

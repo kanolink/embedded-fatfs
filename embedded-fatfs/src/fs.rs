@@ -18,8 +18,8 @@ use crate::error::Error;
 use crate::file::File;
 use crate::io::{self, IoBase, Read, ReadLeExt, Seek, SeekFrom, Write, WriteLeExt};
 use crate::table::{
-    alloc_cluster, count_free_clusters, count_free_clusters_from, format_fat, read_fat_flags, ClusterIterator,
-    FreedClusters, RESERVED_FAT_ENTRIES,
+    alloc_cluster, alloc_cluster_chain, count_free_clusters, count_free_clusters_from, format_fat, read_fat_flags,
+    ClusterIterator, FreedClusters, RESERVED_FAT_ENTRIES,
 };
 use crate::time::{DefaultTimeProvider, TimeProvider};
 
@@ -677,6 +677,51 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
             }
         }
         Ok(cluster)
+    }
+
+    /// Allocates up to `count` clusters as one chain linked after `prev_cluster`; see
+    /// [`alloc_cluster_chain`]. Returns the first cluster of the new chain and how many clusters it
+    /// has; fewer than `count` means the volume ran out of free clusters. After an error the free
+    /// cluster count becomes an estimate, too high by the clusters marked before it.
+    pub(crate) async fn alloc_clusters(
+        &self,
+        prev_cluster: Option<u32>,
+        count: u32,
+    ) -> Result<(Option<u32>, u32), Error<IO::Error>> {
+        trace!("alloc_clusters {}", count);
+        if count == 0 {
+            return Ok((None, 0));
+        }
+        // As in `alloc_cluster`: a volume counted full on this mount is not searched.
+        if self.fs_info.borrow().counted_free_clusters() == Some(0) {
+            return Ok((None, 0));
+        }
+        let hint = self.fs_info.borrow().next_free_cluster;
+        let allocated = {
+            let mut fat = self.fat_slice();
+            alloc_cluster_chain(
+                &mut fat,
+                self.fat_type,
+                prev_cluster,
+                hint,
+                self.total_clusters,
+                count,
+                self.free_count_next(),
+            )
+            .await
+            .inspect_err(|_| self.distrust_free_count())?
+        };
+        let Some((first, last)) = allocated.ends else {
+            return Ok((None, 0));
+        };
+        let mut fs_info = self.fs_info.borrow_mut();
+        fs_info.set_next_free_cluster(last + 1);
+        fs_info.map_free_clusters(|n| n.saturating_sub(allocated.count));
+        if let Some(mut free_count) = self.free_count.get() {
+            free_count.free = free_count.free.saturating_sub(allocated.below);
+            self.free_count.set(Some(free_count));
+        }
+        Ok((Some(first), allocated.count))
     }
 
     /// Returns status flags for this volume.
