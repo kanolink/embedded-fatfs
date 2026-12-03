@@ -1064,6 +1064,132 @@ async fn test_truncate_front_fat32() {
     call_with_fs(&test_truncate_front, FAT32_IMG, 18).await
 }
 
+async fn test_truncate_front_across_windows(fs: FileSystem) {
+    // Two files written a cluster at a time in turn: each chain takes every other cluster, so its
+    // FAT entries are not contiguous and the chain crosses several 512-byte FAT windows.
+    let root_dir = fs.root_dir();
+    let cluster_size = fs.cluster_size() as usize;
+    let before = fs.stats().await.unwrap().free_clusters();
+    let clusters = 300;
+    let data_a: Vec<u8> = (0..cluster_size * clusters).map(|i| (i % 253) as u8).collect();
+    let data_b: Vec<u8> = (0..cluster_size * clusters).map(|i| (i % 241) as u8).collect();
+    let mut a = root_dir.create_file("a.bin").await.unwrap();
+    let mut b = root_dir.create_file("b.bin").await.unwrap();
+    for i in 0..clusters {
+        let range = i * cluster_size..(i + 1) * cluster_size;
+        a.write_all(&data_a[range.clone()]).await.unwrap();
+        b.write_all(&data_b[range]).await.unwrap();
+    }
+    a.flush().await.unwrap();
+    b.flush().await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - 2 * clusters as u32);
+
+    // Free in steps that do not line up with the windows, checking the rest each time.
+    let mut freed = 0;
+    while freed < clusters {
+        let step = 37.min(clusters - freed);
+        let left = a.truncate_front(step as u32).await.unwrap() as usize;
+        freed += step;
+        assert_eq!(left, cluster_size * (clusters - freed));
+        assert_eq!(
+            fs.stats().await.unwrap().free_clusters(),
+            before - (2 * clusters - freed) as u32
+        );
+        a.seek(SeekFrom::Start(0)).await.unwrap();
+        assert_eq!(read_to_end(&mut a).await.unwrap(), data_a[freed * cluster_size..]);
+    }
+    a.close().await.unwrap();
+
+    // The other chain is untouched.
+    b.seek(SeekFrom::Start(0)).await.unwrap();
+    assert_eq!(read_to_end(&mut b).await.unwrap(), data_b);
+    b.close().await.unwrap();
+    root_dir.remove("a.bin").await.unwrap();
+    root_dir.remove("b.bin").await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before);
+}
+
+#[tokio::test]
+async fn test_truncate_front_across_windows_fat12() {
+    call_with_fs(&test_truncate_front_across_windows, FAT12_IMG, 19).await
+}
+
+#[tokio::test]
+async fn test_truncate_front_across_windows_fat16() {
+    call_with_fs(&test_truncate_front_across_windows, FAT16_IMG, 19).await
+}
+
+#[tokio::test]
+async fn test_truncate_front_across_windows_fat32() {
+    call_with_fs(&test_truncate_front_across_windows, FAT32_IMG, 19).await
+}
+
+async fn test_preallocate_into_scattered_free_clusters(fs: FileSystem) {
+    // Two files take every other cluster; removing one leaves free clusters scattered over
+    // several FAT windows, which a preallocation then has to chain together.
+    let root_dir = fs.root_dir();
+    let cluster_size = fs.cluster_size() as usize;
+    let before = fs.stats().await.unwrap().free_clusters();
+    let clusters = 300;
+    let data_b: Vec<u8> = (0..cluster_size * clusters).map(|i| (i % 241) as u8).collect();
+    let mut a = root_dir.create_file("a.bin").await.unwrap();
+    let mut b = root_dir.create_file("b.bin").await.unwrap();
+    for i in 0..clusters {
+        a.write_all(&vec![0xAA; cluster_size]).await.unwrap();
+        b.write_all(&data_b[i * cluster_size..(i + 1) * cluster_size])
+            .await
+            .unwrap();
+    }
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+    root_dir.remove("a.bin").await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - clusters as u32);
+
+    let wanted = clusters - 20;
+    let data_c: Vec<u8> = (0..cluster_size * wanted).map(|i| (i % 251) as u8).collect();
+    let mut c = root_dir.create_file("c.bin").await.unwrap();
+    c.write_all(&data_c[..cluster_size / 2]).await.unwrap();
+    c.preallocate((cluster_size * wanted) as u64).await.unwrap();
+    c.flush().await.unwrap();
+    assert_eq!(
+        fs.stats().await.unwrap().free_clusters(),
+        before - (clusters + wanted) as u32
+    );
+    // Writing the rest takes no new cluster, and every byte reads back.
+    c.write_all(&data_c[cluster_size / 2..]).await.unwrap();
+    c.flush().await.unwrap();
+    assert_eq!(
+        fs.stats().await.unwrap().free_clusters(),
+        before - (clusters + wanted) as u32
+    );
+    c.seek(SeekFrom::Start(0)).await.unwrap();
+    assert_eq!(read_to_end(&mut c).await.unwrap(), data_c);
+    c.close().await.unwrap();
+
+    // The other file is untouched.
+    let mut b = root_dir.open_file("b.bin").await.unwrap();
+    assert_eq!(read_to_end(&mut b).await.unwrap(), data_b);
+    b.close().await.unwrap();
+    root_dir.remove("b.bin").await.unwrap();
+    root_dir.remove("c.bin").await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before);
+}
+
+#[tokio::test]
+async fn test_preallocate_into_scattered_free_clusters_fat12() {
+    call_with_fs(&test_preallocate_into_scattered_free_clusters, FAT12_IMG, 20).await
+}
+
+#[tokio::test]
+async fn test_preallocate_into_scattered_free_clusters_fat16() {
+    call_with_fs(&test_preallocate_into_scattered_free_clusters, FAT16_IMG, 20).await
+}
+
+#[tokio::test]
+async fn test_preallocate_into_scattered_free_clusters_fat32() {
+    call_with_fs(&test_preallocate_into_scattered_free_clusters, FAT32_IMG, 20).await
+}
+
 async fn read_to_end<IO: embedded_io_async::Read>(io: &mut IO) -> Result<Vec<u8>, IO::Error> {
     let mut buf = Vec::new();
     loop {

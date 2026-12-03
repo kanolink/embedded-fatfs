@@ -178,18 +178,9 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             return Ok(self.size().unwrap_or(0));
         }
         // The cluster after the ones to free; `None` when the chain ends with them.
-        let mut rest = Some(first);
         let mut iter = self.fs.cluster_iter(first);
-        for _ in 0..clusters {
-            match iter.next().await {
-                Some(Ok(next)) => rest = Some(next),
-                Some(Err(err)) => return Err(err),
-                None => {
-                    rest = None;
-                    break;
-                }
-            }
-        }
+        iter.skip(clusters).await?;
+        let rest = iter.current();
         let cut = clusters.saturating_mul(self.fs.cluster_size());
         let fat_type = self.fs.fat_type();
         if let Some(ref mut e) = self.context.entry {
@@ -252,23 +243,23 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
             ),
         };
         if let Some(start) = last {
+            // `skip` counts `start` itself, which `count` already holds.
             let mut iter = self.fs.cluster_iter(start);
-            while let Some(cluster) = iter.next().await {
-                last = Some(cluster?);
-                count += 1;
+            count += iter.skip(u32::MAX).await?.saturating_sub(1);
+            if let Some(end) = iter.previous() {
+                last = Some(end);
             }
         }
         if count < wanted {
             // As for a write: the FAT is about to change.
             self.fs.set_dirty_flag(true).await?;
-        }
-        while count < wanted {
-            let cluster = self.fs.alloc_cluster(last, false).await?;
-            if self.context.first_cluster.is_none() {
-                self.set_first_cluster(cluster);
+            let (first, allocated) = self.fs.alloc_clusters(last, wanted - count).await?;
+            if let (Some(first), None) = (first, self.context.first_cluster) {
+                self.set_first_cluster(first);
             }
-            last = Some(cluster);
-            count += 1;
+            if allocated < wanted - count {
+                return Err(Error::NotEnoughSpace);
+            }
         }
         Ok(())
     }
