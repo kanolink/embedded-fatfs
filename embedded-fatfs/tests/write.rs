@@ -985,6 +985,85 @@ async fn test_preallocate_fat32() {
     call_with_fs(test_preallocate, FAT32_IMG, 13).await
 }
 
+async fn test_truncate_front(fs: FileSystem) {
+    let root_dir = fs.root_dir();
+    let cluster_size = fs.cluster_size() as usize;
+    let before = fs.stats().await.unwrap().free_clusters();
+    let data: Vec<u8> = (0..cluster_size * 5 + 7).map(|i| (i % 251) as u8).collect();
+    let mut file = root_dir.create_file("front.bin").await.unwrap();
+    file.write_all(&data).await.unwrap();
+    file.flush().await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - 6);
+
+    // Freeing two clusters keeps the rest of the data, now from offset 0.
+    file.seek(SeekFrom::Start(cluster_size as u64 + 3)).await.unwrap();
+    assert_eq!(
+        file.truncate_front(2).await.unwrap() as usize,
+        data.len() - cluster_size * 2
+    );
+    assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 0);
+    assert_eq!(
+        file.seek(SeekFrom::End(0)).await.unwrap(),
+        (data.len() - cluster_size * 2) as u64
+    );
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - 4);
+    file.seek(SeekFrom::Start(0)).await.unwrap();
+    assert_eq!(read_to_end(&mut file).await.unwrap(), data[cluster_size * 2..]);
+
+    // Zero clusters changes nothing; the entry on disk holds the new start and size.
+    file.truncate_front(0).await.unwrap();
+    file.close().await.unwrap();
+    let mut file = root_dir.open_file("front.bin").await.unwrap();
+    assert_eq!(read_to_end(&mut file).await.unwrap(), data[cluster_size * 2..]);
+
+    // The last cluster holds only part of a cluster; freeing past it empties the file.
+    assert_eq!(file.truncate_front(3).await.unwrap(), 7);
+    assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 7);
+    file.seek(SeekFrom::Start(0)).await.unwrap();
+    assert_eq!(read_to_end(&mut file).await.unwrap(), data[cluster_size * 5..]);
+    assert_eq!(file.truncate_front(10).await.unwrap(), 0);
+    assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 0);
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before);
+    file.truncate_front(1).await.unwrap();
+    file.close().await.unwrap();
+
+    // The emptied file reopens empty, takes new data and can be removed.
+    let mut file = root_dir.open_file("front.bin").await.unwrap();
+    assert!(read_to_end(&mut file).await.unwrap().is_empty());
+    file.write_all(&data[..10]).await.unwrap();
+    file.close().await.unwrap();
+    root_dir.remove("front.bin").await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before);
+
+    // A chain longer than the size (preallocated) frees clusters past the size too.
+    let mut file = root_dir.create_file("front2.bin").await.unwrap();
+    file.write_all(&data[..cluster_size]).await.unwrap();
+    file.preallocate((cluster_size * 3) as u64).await.unwrap();
+    file.flush().await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - 3);
+    file.truncate_front(2).await.unwrap();
+    assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 0);
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before - 1);
+    file.truncate_front(1).await.unwrap();
+    assert_eq!(fs.stats().await.unwrap().free_clusters(), before);
+    file.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_truncate_front_fat12() {
+    call_with_fs(&test_truncate_front, FAT12_IMG, 18).await
+}
+
+#[tokio::test]
+async fn test_truncate_front_fat16() {
+    call_with_fs(&test_truncate_front, FAT16_IMG, 18).await
+}
+
+#[tokio::test]
+async fn test_truncate_front_fat32() {
+    call_with_fs(&test_truncate_front, FAT32_IMG, 18).await
+}
+
 async fn read_to_end<IO: embedded_io_async::Read>(io: &mut IO) -> Result<Vec<u8>, IO::Error> {
     let mut buf = Vec::new();
     loop {

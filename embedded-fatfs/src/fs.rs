@@ -604,6 +604,17 @@ impl<IO: ReadWriteSeek, TP, OCC> FileSystem<IO, TP, OCC> {
         Ok(())
     }
 
+    /// Frees at most `count` clusters of the chain starting at `cluster`, from its start.
+    pub(crate) async fn free_cluster_chain_start(&self, cluster: u32, count: u32) -> Result<(), Error<IO::Error>> {
+        let mut iter = self.cluster_iter(cluster);
+        let freed = iter
+            .free_first(count, self.free_count_next())
+            .await
+            .inspect_err(|_| self.distrust_free_count())?;
+        self.note_freed(freed);
+        Ok(())
+    }
+
     /// A chain was freed only in part: how many clusters were freed before the error is not known,
     /// so the free cluster count becomes an estimate, too low, and a count in progress starts over.
     /// A count too low that reached 0 would refuse every allocation.

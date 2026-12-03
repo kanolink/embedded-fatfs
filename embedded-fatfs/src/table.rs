@@ -693,6 +693,28 @@ where
         }
     }
 
+    /// Frees at most `count` clusters from the current cluster on and stops at the cluster after
+    /// them, which becomes the current one. Counts as [`ClusterIterator::free`].
+    pub(crate) async fn free_first(&mut self, count: u32, below: u32) -> Result<FreedClusters, Error<E>> {
+        let mut freed = FreedClusters::default();
+        while freed.count < count {
+            let Some(n) = self.cluster else {
+                break;
+            };
+            // A read error leaves `self.cluster` unchanged; freeing it again would loop forever.
+            if let Some(Err(err)) = self.next().await {
+                return Err(err);
+            }
+            write_fat(self.fat.borrow_mut(), self.fat_type, n, FatValue::Free).await?;
+            freed.count += 1;
+            if n < below {
+                freed.below += 1;
+            }
+            freed.lowest = Some(freed.lowest.map_or(n, |lowest| cmp::min(lowest, n)));
+        }
+        Ok(freed)
+    }
+
     /// Frees the chain from the current cluster on. Counts the clusters it freed, and of them the
     /// ones numbered below `below`. On an error the clusters freed before it are not reported.
     pub(crate) async fn free(&mut self, below: u32) -> Result<FreedClusters, Error<E>> {

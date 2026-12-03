@@ -191,3 +191,40 @@ async fn truncate_with_failing_chain_read_forgets_the_chain() {
     }
     assert_eq!(content, b"hello");
 }
+
+#[tokio::test]
+async fn truncate_front_frees_the_first_clusters_and_keeps_the_rest() {
+    let volume = Volume::new().await;
+    let cluster_size = volume.fs.cluster_size() as u64;
+    let root = volume.fs.root_dir();
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+
+    assert_eq!(u64::from(file.truncate_front(2).await.unwrap()), cluster_size);
+    assert_eq!(volume.entry(3), 0);
+    assert_eq!(volume.entry(4), 0);
+    assert!(volume.entry(5) >= 0x0FFF_FFF8, "cluster 5 still ends the chain");
+    drop(file);
+
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+    assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), cluster_size);
+}
+
+#[tokio::test]
+async fn truncate_front_with_failing_chain_read_changes_nothing() {
+    let volume = Volume::new().await;
+    let cluster_size = volume.fs.cluster_size() as u64;
+    let root = volume.fs.root_dir();
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+
+    // The walk to the cluster after the two to free reads cluster 4's entry and fails there,
+    // before the directory entry or any FAT entry changes.
+    volume.fail_reads_of_entry(Some(4));
+    assert!(file.truncate_front(2).await.is_err());
+    volume.fail_reads_of_entry(None);
+    assert_eq!(volume.entry(3), 4);
+    assert_eq!(volume.entry(4), 5);
+    drop(file);
+
+    let mut file = root.open_file("LOG.TXT").await.unwrap();
+    assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 3 * cluster_size);
+}
