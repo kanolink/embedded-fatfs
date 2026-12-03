@@ -143,6 +143,69 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
         }
     }
 
+    /// Free the first `clusters` clusters of the file and keep the rest of its chain as the file.
+    /// Returns the new size.
+    ///
+    /// The size shrinks by the bytes those clusters hold, to 0 when it ends in them or the chain
+    /// ends with them, and the position goes back to the start. The bytes after the freed
+    /// clusters stay as they are, now at offsets lower by the bytes freed.
+    ///
+    /// Only the clusters it frees are read, so a call costs the same however long the file is.
+    /// Cutting a file from its end with [`File::truncate`] follows the chain from the first
+    /// cluster to the cut instead, so cutting a long file down in steps that way takes time in
+    /// proportion to the square of its length, and this way in proportion to its length.
+    ///
+    /// The directory entry is written and the storage flushed before any cluster is freed: a
+    /// power loss in between leaves the clusters allocated to no file, which a filesystem check
+    /// reports as lost clusters, and never leaves a file whose chain starts in a free cluster.
+    ///
+    /// Only this handle follows the change. Another handle open on the same file keeps the old
+    /// first cluster and would read or write freed clusters; open the file again instead.
+    ///
+    /// # Errors
+    ///
+    /// `Error::InvalidInput` for a directory or the root directory. `Error::Io` will be returned
+    /// if the underlying storage object returned an I/O error.
+    pub async fn truncate_front(&mut self, clusters: u32) -> Result<u32, Error<IO::Error>> {
+        trace!("File::truncate_front {}", clusters);
+        if self.is_dir() || self.context.entry.is_none() {
+            return Err(Error::InvalidInput);
+        }
+        let Some(first) = self.context.first_cluster else {
+            return Ok(self.size().unwrap_or(0));
+        };
+        if clusters == 0 {
+            return Ok(self.size().unwrap_or(0));
+        }
+        // The cluster after the ones to free; `None` when the chain ends with them.
+        let mut rest = Some(first);
+        let mut iter = self.fs.cluster_iter(first);
+        for _ in 0..clusters {
+            match iter.next().await {
+                Some(Ok(next)) => rest = Some(next),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    rest = None;
+                    break;
+                }
+            }
+        }
+        let cut = clusters.saturating_mul(self.fs.cluster_size());
+        let fat_type = self.fs.fat_type();
+        if let Some(ref mut e) = self.context.entry {
+            let size = e.inner().size().unwrap_or(0);
+            e.set_size(if rest.is_some() { size.saturating_sub(cut) } else { 0 });
+            e.set_first_cluster(rest, fat_type);
+        }
+        self.context.first_cluster = rest;
+        self.context.current_cluster = None;
+        self.context.previous_cluster = None;
+        self.context.offset = 0;
+        self.flush().await?;
+        self.fs.free_cluster_chain_start(first, clusters).await?;
+        Ok(self.size().unwrap_or(0))
+    }
+
     /// Allocate clusters past the end of the file until its cluster chain covers `len` bytes.
     ///
     /// The size and the position do not change, like `fallocate` with `FALLOC_FL_KEEP_SIZE`.
